@@ -1,16 +1,25 @@
 import uuid
-from contextlib import asynccontextmanager
 from collections import defaultdict
-from fastapi import FastAPI, HTTPException, Request
-from rag_chatbot.retrieval.retriever import HybridRetriever
-from rag_chatbot.generation.chain import create_rag_chain, ask_with_retry
-from rag_chatbot.api.models import AskRequest, AskResponse
-from rag_chatbot.api.models import HealthResponse, MetricsResponse
-from rag_chatbot.ingestion.embedder import fetch_all_chunks_from_pinecone
+from contextlib import asynccontextmanager
+
+import structlog
+from fastapi import FastAPI, HTTPException, Request, Response
+from starlette.concurrency import run_in_threadpool
+
 from rag_chatbot.api.cache import ResponseCache
 from rag_chatbot.api.middleware import check_rate_limit
-import structlog
-
+from rag_chatbot.api.models import (
+    AskRequest,
+    AskResponse,
+    HealthResponse,
+    JobResponse,
+    MetricsResponse,
+    ResultResponse,
+)
+from rag_chatbot.api.tasks import celery_app, run_rag_task
+from rag_chatbot.generation.chain import ask_with_retry, create_rag_chain
+from rag_chatbot.ingestion.embedder import fetch_all_chunks_from_pinecone
+from rag_chatbot.retrieval.retriever import HybridRetriever
 
 structlog.configure(
     processors=[
@@ -62,18 +71,24 @@ def health(request: Request) -> HealthResponse:
         return HealthResponse(status="degraded", pinecone=False, groq=False)
 
 
-@app.post("/ask", response_model=AskResponse, tags=["rag"])
-def ask(ask_request: AskRequest, request: Request) -> AskResponse:
+@app.post(
+    "/ask",
+    response_model=AskResponse | JobResponse,
+    tags=["rag"],
+)
+async def ask(
+    ask_request: AskRequest,
+    request: Request,
+    response: Response,
+) -> AskResponse | JobResponse:
     request_id = str(uuid.uuid4())
     log.info("ask.received", request_id=request_id,
              user=ask_request.user_id,
              question_preview=ask_request.question[:60])
 
-    # Step 1: Redis rate limit (raises 429 if over limit)
-    check_rate_limit(ask_request.user_id)
+    await run_in_threadpool(check_rate_limit, ask_request.user_id)
 
-    # Step 2+3: Cache lookup (exact then semantic)
-    cached = _cache.get(ask_request.question)
+    cached = await run_in_threadpool(_cache.get, ask_request.question)
 
     if cached:
         _metrics["cache_hits"] += 1
@@ -81,15 +96,48 @@ def ask(ask_request: AskRequest, request: Request) -> AskResponse:
         log.info("ask.cache_hit", request_id=request_id)
         return AskResponse(answer=cached, latency_ms=0, request_id=request_id)
 
-    # Step 4: Full RAG pipeline
-    try:
-        response = ask_with_retry(request.app.state.chain,
-                                  ask_request.question)
-    except Exception:
-        raise HTTPException(status_code=503,
-                            detail="LLM temporarily unavailable.")
+    if ask_request.async_run:
+        try:
+            task = await run_in_threadpool(
+                run_rag_task.delay,
+                ask_request.question,
+                ask_request.user_id,
+            )
+        except Exception as exc:
+            log.error(
+                "ask.enqueue_failed",
+                request_id=request_id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Task queue temporarily unavailable.",
+            ) from exc
 
-    _cache.set(ask_request.question, response["answer"])
+        _metrics["total_requests"] += 1
+        response.status_code = 202
+        return JobResponse(
+            job_id=task.id,
+            status="queued",
+            poll_url=f"/result/{task.id}",
+        )
+
+    try:
+        response = await run_in_threadpool(
+            ask_with_retry,
+            request.app.state.chain,
+            ask_request.question,
+        )
+    except Exception as exc:
+        log.error("ask.failed", request_id=request_id, error=str(exc))
+        raise HTTPException(status_code=503,
+                            detail="LLM temporarily unavailable.") from exc
+
+    await run_in_threadpool(
+        _cache.set,
+        ask_request.question,
+        response["answer"],
+    )
 
     _metrics["total_requests"] += 1
     _metrics["groq_calls"] += 1
@@ -99,6 +147,50 @@ def ask(ask_request: AskRequest, request: Request) -> AskResponse:
         answer=response["answer"],
         latency_ms=response["latency_ms"],
         request_id=request_id
+    )
+
+
+def _read_task_result(job_id: str) -> tuple[str, object | None]:
+    task = celery_app.AsyncResult(job_id)
+    state = task.state
+    if state in {"SUCCESS", "FAILURE", "REVOKED"}:
+        return state, task.result
+    return state, None
+
+
+@app.get(
+    "/result/{job_id}",
+    response_model=ResultResponse,
+    response_model_exclude_unset=True,
+    tags=["rag"],
+)
+async def get_result(job_id: str) -> ResultResponse:
+    state, result = await run_in_threadpool(_read_task_result, job_id)
+
+    if state == "PENDING":
+        return ResultResponse(job_id=job_id, status="queued")
+    if state in {"STARTED", "RETRY"}:
+        return ResultResponse(job_id=job_id, status="started")
+    if state == "SUCCESS":
+        if not isinstance(result, dict) or not isinstance(
+            result.get("answer"), str
+        ):
+            log.error("result.invalid_task_result", job_id=job_id)
+            return ResultResponse(
+                job_id=job_id,
+                status="failure",
+                error="Task returned an invalid result.",
+            )
+        return ResultResponse(
+            job_id=job_id,
+            status="success",
+            answer=result["answer"],
+        )
+
+    return ResultResponse(
+        job_id=job_id,
+        status="failure",
+        error=str(result) if result else "Task failed.",
     )
 
 
