@@ -1,23 +1,34 @@
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from rag_chatbot.api import main as api_main
 from rag_chatbot.api.main import app
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
     """
-    Create a TestClient with mocked app.state.
+    Create a TestClient with mocked application state and lifespan.
 
-    By setting app.state.chain and app.state.retriever before yielding,
-    we bypass the lifespan startup function and its external calls.
+    The no-op lifespan avoids Pinecone startup calls in API unit tests.
 
     The chain mock returns a fixed answer string so tests are deterministic.
     """
     mock_chain = MagicMock()
     mock_chain.invoke.return_value = "The voltage limit is 48V."
+    monkeypatch.setattr(api_main, "check_rate_limit", lambda user_id: None)
+    monkeypatch.setattr(api_main._cache, "get", lambda question: None)
+    monkeypatch.setattr(api_main._cache, "set", lambda question, answer: None)
+
+    @asynccontextmanager
+    async def mock_lifespan(_app):
+        yield
+
+    monkeypatch.setattr(app.router, "lifespan_context", mock_lifespan)
 
     with TestClient(app) as c:
         app.state.chain = mock_chain
@@ -77,3 +88,79 @@ def test_metrics_endpoint_returns_counters(client):
 
     assert response.status_code == 200
     assert "total_requests" in response.json()
+
+
+def test_async_ask_enqueues_job(client, monkeypatch):
+    task = SimpleNamespace(id="job-123")
+    delay = MagicMock(return_value=task)
+    monkeypatch.setattr(api_main.run_rag_task, "delay", delay)
+
+    response = client.post(
+        "/ask",
+        json={
+            "question": "What is the voltage limit?",
+            "user_id": "test",
+            "async_run": True,
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {
+        "job_id": "job-123",
+        "status": "queued",
+        "poll_url": "/result/job-123",
+    }
+    delay.assert_called_once_with("What is the voltage limit?", "test")
+
+
+def test_async_ask_returns_cached_answer_without_enqueuing(client, monkeypatch):
+    monkeypatch.setattr(api_main._cache, "get", lambda question: "Cached answer.")
+    delay = MagicMock()
+    monkeypatch.setattr(api_main.run_rag_task, "delay", delay)
+
+    response = client.post(
+        "/ask",
+        json={
+            "question": "What is the voltage limit?",
+            "user_id": "test",
+            "async_run": True,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Cached answer."
+    delay.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("state", "result", "expected"),
+    [
+        ("PENDING", None, {"status": "queued"}),
+        ("STARTED", None, {"status": "started"}),
+        ("SUCCESS", {"answer": "It is 48V."}, {
+            "status": "success",
+            "answer": "It is 48V.",
+        }),
+        ("FAILURE", RuntimeError("Worker failed"), {
+            "status": "failure",
+            "error": "Worker failed",
+        }),
+    ],
+)
+def test_result_endpoint_reports_task_state(
+    client,
+    monkeypatch,
+    state,
+    result,
+    expected,
+):
+    monkeypatch.setattr(
+        api_main.celery_app,
+        "AsyncResult",
+        lambda job_id: SimpleNamespace(state=state, result=result),
+    )
+
+    response = client.get("/result/job-123")
+
+    assert response.status_code == 200
+    assert response.json() == {"job_id": "job-123", **expected}
