@@ -49,6 +49,7 @@ dependencies = [
 [project.scripts]
 ingest = "rag_chatbot.ingestion.ingest:run_ingestion"
 serve = "rag_chatbot.api.main:start"
+worker = "rag_chatbot.api.tasks:start_worker"
 evaluate = "rag_chatbot.evaluation.evaluate:run_evaluation"
 
 # --- Dev dependencies (not in Docker) ---
