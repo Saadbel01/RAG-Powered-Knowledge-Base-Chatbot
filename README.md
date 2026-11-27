@@ -3,13 +3,13 @@
 
 A document-grounded question-answering API built with **FastAPI**, **LangChain**, **Pinecone**, **BM25 utilities**, **BGE embeddings**, and **Groq**. The project turns PDF documents into searchable chunks and uses the most relevant chunks as context for an LLM answer.
 
-This repository is the working prototype described by the supplied RAG implementation and production-design guides. The core RAG path is implemented and tested offline where possible. Some production components from the guides are intentionally marked as future work below.
+This repository is the working prototype described by the supplied RAG implementation and production-design guides. The core RAG path is implemented and tested offline where possible. Some production components from the guides remain future work.
 
 ## What This Project Does
 
 The RAG pipeline has two phases. The first phase prepares the knowledge base. The second phase uses that knowledge base to answer a user question. This separation is important: indexing is performed when documents change, while querying happens for every request.
 
-The current implementation is a small, production-minded prototype. It already keeps expensive model setup outside the request handler and separates ingestion from serving. Production infrastructure such as Redis, queues, replicas, and a load balancer is shown as a future extension, not as an implemented feature.
+The current implementation is a small, production-minded prototype. It keeps expensive model setup outside the request handler and separates ingestion from serving. Celery supports asynchronous RAG jobs; replicas, a load balancer, and other production infrastructure remain future extensions.
 
 ```mermaid
 %%{init: {'themeVariables': {'fontSize': '18px'}, 'flowchart': {'nodeSpacing': 60, 'rankSpacing': 90, 'diagramPadding': 24}}}%%
@@ -38,13 +38,15 @@ flowchart TB
 		Groq --> Response[12. Return AskResponse<br/>answer + latency + request_id]
 	end
 
+	API -. async_run=true .-> Queue[(Redis broker + result backend)]
+	Queue --> Worker[Celery worker] --> Search
+
 	Store --> Search
 
 	subgraph PROD[Production extensions - future work]
 		direction LR
 		LB[Load balancer] -.-> API
 		Cache[(Redis cache)] -.-> API
-		Queue[Task queue + workers] -.-> Groq
 		Metrics[Shared metrics and tracing] -.-> API
 	end
 ```
@@ -53,11 +55,11 @@ flowchart TB
 
 **Phase 1: Indexing.** `uv run ingest` loads PDF pages, splits them into overlapping chunks, creates local embeddings, and stores the vectors in Pinecone. This phase is not repeated automatically when the API starts.
 
-**Phase 2: Querying.** `POST /ask` validates the question, checks the in-memory rate limiter, embeds the question locally, searches Pinecone, reranks the results, formats their source metadata into context, and calls Groq. The response is returned synchronously.
+**Phase 2: Querying.** `POST /ask` validates and rate-limits the question, checks the response cache, then either runs the RAG pipeline inline or queues it when `async_run=true`. Queued jobs are checked with `GET /result/{job_id}`.
 
 The prompt is deliberately grounded: the model is told to use only the retrieved context and to return a fixed fallback sentence when the context does not contain the answer.
 
-The dashed production extensions show how the same two-phase design can grow. A load balancer can distribute API replicas, Redis can provide shared cache and rate-limit state, workers can process slow requests asynchronously, and shared observability can collect metrics and traces. None of those extensions are implemented in the current repository.
+The dashed production extensions show how the same two-phase design can grow. A load balancer can distribute API replicas, and shared observability can collect metrics and traces. The async queue uses Redis as its broker and result backend; it does not yet provide distributed deployment or persistent metrics.
 
 ## Current Status
 
@@ -83,8 +85,6 @@ The production architecture guide describes these components, but they are not c
 
 - Redis exact or semantic response cache.
 - Redis-backed global rate limiting.
-- Background task queue and worker processes.
-- HTTP `202 Accepted` job flow with polling.
 - Load balancer, multiple API replicas, and autoscaling.
 - Persistent metrics and dashboards such as Prometheus/Grafana.
 - Full structured request tracing and production alerting.
@@ -93,7 +93,7 @@ The production architecture guide describes these components, but they are not c
 - Multi-tenant Pinecone namespaces.
 - Robust document versioning and cache invalidation.
 
-The current server executes retrieval and generation during the request. That is simple and appropriate for a prototype, but it means a slow LLM call keeps the request open and each process has its own rate-limit state. Although BM25 and RRF are implemented in `retriever.py`, the API creates `HybridRetriever()` without an `all_chunks` corpus, so the live API uses Pinecone dense retrieval followed by cross-encoder reranking.
+`POST /ask` runs retrieval and generation during the request by default. Set `async_run` to `true` to enqueue the request with Celery and poll its result. The API still has per-process metrics and rate-limit state. Although BM25 and RRF are implemented in `retriever.py`, the API uses Pinecone dense retrieval followed by cross-encoder reranking.
 
 ## Repository Layout
 
@@ -142,9 +142,9 @@ The repository contains BM25 and RRF support for combining semantic and exact-te
 
 Groq provides a fast hosted LLM and keeps the application server lightweight. The tradeoffs are external-service dependency, API quotas, network latency, and usage limits. The retry wrapper handles transient failures, but it is not a queue or a quota-management system.
 
-### Synchronous FastAPI endpoint
+### Synchronous and asynchronous FastAPI endpoint
 
-The current endpoint is deliberately straightforward: validate, rate-limit, retrieve, generate, and return. The route function is synchronous, and `chain.invoke()` performs retrieval and generation before the response is returned. This makes the code easy to understand, but long requests can still time out under heavy load.
+`POST /ask` validates and rate-limits each request, then checks the response cache. By default, it runs retrieval and generation before returning. Set `async_run` to `true` to enqueue a Celery job and poll `GET /result/{job_id}` until it succeeds or fails. Start a worker with `uv run worker`; Redis is used as the Celery broker and result backend.
 
 ### In-memory rate limiter
 
@@ -238,6 +238,7 @@ Rules:
 - `question` is required.
 - `question` must contain between 5 and 1000 characters.
 - `user_id` defaults to `anonymous` and identifies the rate-limit bucket.
+- `async_run` defaults to `false`; set it to `true` to enqueue the request.
 
 Successful response:
 
@@ -249,14 +250,31 @@ Successful response:
 }
 ```
 
+When `async_run` is `true` and there is no cache hit, the response is:
+
+```json
+{
+  "job_id": "a1b2c3d4",
+  "status": "queued",
+  "poll_url": "/result/a1b2c3d4"
+}
+```
+
+Poll `GET /result/{job_id}` for `queued`, `started`, `success`, or `failure` status. Successful results include `answer`; failed results include `error`. Celery results expire after 10 minutes.
+
 Possible status codes:
 
 | Status | Meaning |
 | --- | --- |
 | `200` | Answer generated successfully |
+| `202` | RAG job queued; poll the returned `poll_url` |
 | `422` | Request validation failed |
-| `429` | The in-memory user token bucket is empty |
-| `503` | The generation chain failed after retrying |
+| `429` | The user rate limit is exhausted |
+| `503` | The task queue or generation chain is unavailable |
+
+### `GET /result/{job_id}`
+
+Poll the URL returned for a queued request. The response status is `queued` or `started` while the worker is processing, then `success` with an `answer` or `failure` with an `error`.
 
 ### `GET /health`
 
@@ -352,10 +370,9 @@ The next practical steps are:
 3. Add retrieval tests for BM25, RRF ordering, empty results, and reranking behavior; then pass a loaded chunk corpus to the API if hybrid retrieval is desired.
 4. Add a Redis exact-match cache, then semantic caching with explicit TTL and invalidation after ingestion.
 5. Move rate limiting and metrics to shared infrastructure.
-6. Add a background queue and worker API for long-running requests.
-7. Add active dependency health checks and structured request correlation logs.
-8. Add Docker, CI, deployment configuration, and load testing.
-9. Add document versions and Pinecone namespaces for multi-tenant isolation.
+6. Add active dependency health checks and structured request correlation logs.
+7. Add Docker, CI, deployment configuration, and load testing.
+8. Add document versions and Pinecone namespaces for multi-tenant isolation.
 
 These changes should be introduced incrementally. The current prototype provides the retrieval and generation foundation; the remaining work mainly addresses shared state, resilience, operations, and scale.
 
