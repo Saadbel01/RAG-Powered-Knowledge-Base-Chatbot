@@ -42,6 +42,7 @@ dependencies = [
     "groq==0.11.0",
     "pandas==2.2.0",
     "redis>=8.1.0",
+    "celery",
 ]
 
 # --- Project scripts: uv run <script> ---
