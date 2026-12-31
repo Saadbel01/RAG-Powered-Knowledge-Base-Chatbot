@@ -1,40 +1,32 @@
 from pathlib import Path
+
+import structlog
 from langchain.schema import Document
 from langchain_community.document_loaders import PyPDFLoader
-import structlog
-
 
 log = structlog.get_logger(__name__)
 
 
 def load_documents(data_folder: str = "data") -> list[Document]:
+    p = Path(data_folder)
+    if not p.exists():
+        raise FileNotFoundError(f"The folder '{data_folder}' does not exist.")
+    if not p.is_dir():
+        raise NotADirectoryError(f"'{data_folder}' is not a directory.")
+
+    files = sorted(f for f in p.iterdir() if f.is_file())
+    log.info("loader.start", file_count=len(files))
 
     documents: list[Document] = []
-
-    try:
-        p = Path(data_folder)
-        files = [f for f in p.iterdir() if f.is_file()]
-        log.info("loader.start", file_count=len(files))
+    for item in files:
+        if item.suffix.lower() != ".pdf":
+            log.debug("loader.skip", file=item.name)
+            continue
         try:
+            loader = PyPDFLoader(str(item))
+            documents.extend(loader.load())
+        except Exception as exc:
+            log.error("loader.error", file=item.name, error=str(exc))
 
-            for item in files:
-                if item.suffix.lower() == ".pdf":
-                    document = PyPDFLoader(item)
-                    documents += document.load()
-                else:
-                    log.debug("loader.skip", file=item.name)
-                    continue
-        except Exception as e:
-            log.error("loader.error", file=item.name, error=str(e))
-
-    except FileNotFoundError:
-        print(f"The folder '{data_folder}' does not exist.")
-        exit(1)
-    except Exception as e:
-        print(f"Unexpected error: {e}")
-        exit(1)
     log.info("loader.done", total=len(documents))
     return documents
-
-
-load_documents()
