@@ -2,9 +2,11 @@ from pathlib import Path
 
 import structlog
 from langchain.schema import Document
-from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.document_loaders import PyPDFLoader, TextLoader
 
 log = structlog.get_logger(__name__)
+
+SUPPORTED_EXTENSIONS = {".pdf", ".txt"}
 
 
 def load_documents(data_folder: str = "data") -> list[Document]:
@@ -19,11 +21,15 @@ def load_documents(data_folder: str = "data") -> list[Document]:
 
     documents: list[Document] = []
     for item in files:
-        if item.suffix.lower() != ".pdf":
+        suffix = item.suffix.lower()
+        if suffix not in SUPPORTED_EXTENSIONS:
             log.debug("loader.skip", file=item.name)
             continue
         try:
-            loader = PyPDFLoader(str(item))
+            if suffix == ".pdf":
+                loader = PyPDFLoader(str(item))
+            else:
+                loader = TextLoader(str(item), encoding="utf-8")
             documents.extend(loader.load())
         except Exception as exc:
             log.error("loader.error", file=item.name, error=str(exc))
