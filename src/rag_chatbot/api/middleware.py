@@ -1,10 +1,11 @@
-from time import monotonic
 from collections import defaultdict
-from fastapi import HTTPException
-import redis
 from functools import lru_cache
-from rag_chatbot.config import get_settings
+from time import monotonic, time
 
+import redis
+from fastapi import HTTPException
+
+from rag_chatbot.config import get_settings
 
 _LUA_TOKEN_BUCKET = """
     local key         = KEYS[1]
@@ -16,7 +17,7 @@ _LUA_TOKEN_BUCKET = """
     local tokens      = tonumber(data[1]) or capacity
     local last_refill = tonumber(data[2]) or now
 
-    local elapsed = now - last_refill
+    local elapsed = math.max(0, now - last_refill)
     tokens = math.min(capacity, tokens + elapsed * rate)
 
     if tokens < 1 then
@@ -69,7 +70,7 @@ def check_rate_limit(user_id: str, capacity: int = 10,
     r = _get_redis()
     script = r.register_script(_LUA_TOKEN_BUCKET)
     key = f"ratelimit:{user_id}"
-    now = monotonic()
+    now = time()
 
     allowed = script(keys=[key], args=[capacity, refill_rate, now])
 
